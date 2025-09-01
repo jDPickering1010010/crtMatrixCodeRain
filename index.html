@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Matrix Rain + WebGL CRT Effects</title>
+  <style>
+    .modal {
+      position: fixed;
+      top: 0; left: 0;
+      width: 100vw; height: 100vh;
+      background: rgba(0,0,0,0.8);
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      z-index: 9999;
+    }
+    .modal-content {
+      background: #111;
+      padding: 20px;
+      border-radius: 8px;
+      color: #0BB4FD;
+      font-family: monospace;
+      width: 300px;
+    }
+    .modal-content label {
+      display: block;
+      margin: 10px 0;
+    }
+    .modal-content input[type="range"] {
+      width: 100%;
+    }
+    .hidden {
+      display: none;
+    }
+    * { margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      overflow: hidden;
+      background: #000;
+      position: relative;
+    }
+    canvas {
+      display: block;
+      width: 100vw; height: 100vh;
+      position: relative; z-index: 0;
+    }
+    canvas#matrix { display: none; }
+    :root {
+      --scan-opacity: 0.4;
+      --flicker-offset: 1px;
+      --flicker-duration: 0.15s;
+      --scan-height: 2px;
+    }
+    body::after {
+      content: "";
+      pointer-events: none;
+      position: fixed; inset: 0; z-index: 1;
+      background: repeating-linear-gradient(
+        to bottom,
+        rgba(255,255,255,0.03) 0px,
+        rgba(255,255,255,0.03) 1px,
+        transparent 1px,
+        transparent var(--scan-height)
+      );
+      opacity: var(--scan-opacity);
+      animation: scan-flicker var(--flicker-duration) infinite alternate;
+    }
+    @keyframes scan-flicker {
+      0%   { background-position:0 0; opacity:calc(var(--scan-opacity)*0.85); }
+      50%  { background-position:0 var(--flicker-offset); opacity:calc(var(--scan-opacity)*1.1); }
+      100% { background-position:0 0; opacity:calc(var(--scan-opacity)*0.9); }
+    }
+    @keyframes glitch {
+      0%   { clip:rect(0,100vw,0,0); transform:translate(0,0); }
+      10%  { clip:rect(20px,100vw,30px,0); transform:translate(-5px,-2px) skew(-1deg); }
+      25%  { clip:rect(50px,100vw,80px,0); transform:translate(5px,2px) skew(1deg); }
+      40%  { clip:rect(120px,100vw,140px,0); transform:translate(-3px,1px) skew(-0.5deg); }
+      60%  { clip:rect(0,100vw,100vh,0); transform:translate(0,0); }
+      100% { clip:rect(0,100vw,0,0); transform:translate(0,0); }
+    }
+    @keyframes horizontal-tear {
+      0%   { transform: translateX(0); }
+      25%  { transform: translateX(-10%); }
+      50%  { transform: translateX(10%); }
+      75%  { transform: translateX(-5%); }
+      100% { transform: translateX(0); }
+    }
+    @keyframes screen-jitter {
+      0%,100% { transform: translateY(0); }
+      10%,30%,50%,70%,90% { transform: translateY(-2%); }
+      20%,40%,60%,80% { transform: translateY(2%); }
+    }
+    canvas.glitch        { animation: glitch           300ms steps(2,end) forwards; }
+    canvas.glitch-tear   { animation: horizontal-tear  100ms cubic-bezier(0.86,0,0.07,1) both; }
+    canvas.glitch-jitter { animation: screen-jitter    100ms steps(1) both; }
+  </style>
+</head>
+<body>
+
+  <div id="settingsModal" class="modal hidden">
+    <div class="modal-content">
+      <h2>CRT Effect Settings</h2>
+      <label>Text Color:       <input type="color" id="textColor" value="#0BB4FD"></label>
+      <label>Background Color: <input type="color" id="bgColor"   value="#000000"></label>
+      <label>Scanline Opacity:<input type="range" id="scanOpacity" min="0" max="1" step="0.01" value="0.4"></label>
+      <label>Scanline Height:  <input type="range" id="scanHeight"  min="1" max="5" step="1" value="2"></label>
+      <label>Flicker Speed:    <input type="range" id="flickerSpeed" min="50" max="500" step="10" value="150"></label>
+      <label>Flicker Offset:   <input type="range" id="flickerOffset" min="0" max="5" step="0.5" value="1"></label>
+      <label>Glitch Frequency:<input type="range" id="glitchFreq"   min="1" max="10" step="1" value="5"></label>
+      <label>Glitch Intensity:<input type="range" id="glitchIntensity" min="0" max="1" step="0.1" value="0.5"></label>
+      <button id="closeModal">Close</button>
+    </div>
+  </div>
+
+  <canvas id="matrix"></canvas>
+  <canvas id="gl"></canvas>
+
+  <script>
+    const modal    = document.getElementById("settingsModal");
+    const closeBtn = document.getElementById("closeModal");
+    document.addEventListener("keydown", e => {
+      if (e.code === "Space") modal.classList.toggle("hidden");
+    });
+    closeBtn.addEventListener("click", () => modal.classList.add("hidden"));
+
+    let matrixColor    = "#F00";    // red = glitch ON
+    let bgColor        = "#000000";
+    let glitchIntensity= 0.5;
+    let effectsEnabled = true;
+    let glitchInterval;
+
+    document.addEventListener("keydown", e => {
+      if (e.code === "Enter") {
+        effectsEnabled = !effectsEnabled;
+        if (effectsEnabled) {
+          matrixColor = "#F00";
+          setGlitchFrequency(document.getElementById("glitchFreq").value);
+        } else {
+          matrixColor = "#0F0";
+          clearInterval(glitchInterval);
+          document.getElementById("gl")
+            .classList.remove("glitch","glitch-tear","glitch-jitter");
+        }
+      }
+    });
+
+    const glyphSets = {
+      "Katakana": "アァカサタナハマヤャラワガザダバパイィキシチニヒミリヰギジヂビピウゥクスツヌフムユュルグズブヅプエェケセテネヘメレヱゲゼデベペオォコソトノホモヨョロヲゴゾドボポヴッン".split(""),
+      "Latin":    "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".split(""),
+      "Symbols":  "!@#$%^&*()_+-=[]{}|;':,./<>?".split("")
+    };
+    const glyphKeys = Object.keys(glyphSets);
+    let currentGlyph = 0;
+    let letters      = glyphSets[glyphKeys[currentGlyph]];
+
+    document.addEventListener("keydown", e => {
+      if (e.code === "KeyG") {
+        currentGlyph = (currentGlyph + 1) % glyphKeys.length;
+        letters      = glyphSets[glyphKeys[currentGlyph]];
+        console.log("Glyph set:", glyphKeys[currentGlyph]);
+      }
+    });
+
+    // Settings inputs
+    document.getElementById("textColor").addEventListener("input", e => {
+      matrixColor = e.target.value;
+    });
+    document.getElementById("bgColor").addEventListener("input", e => {
+      bgColor = e.target.value;
+      document.body.style.backgroundColor = bgColor;
+    });
+    document.getElementById("scanOpacity").addEventListener("input", e => {
+      document.documentElement.style.setProperty("--scan-opacity", e.target.value);
+    });
+    document.getElementById("scanHeight").addEventListener("input", e => {
+      document.documentElement.style.setProperty("--scan-height", `${e.target.value}px`);
+    });
+    document.getElementById("flickerSpeed").addEventListener("input", e => {
+      document.documentElement.style.setProperty("--flicker-duration", `${e.target.value}ms`);
+    });
+    document.getElementById("flickerOffset").addEventListener("input", e => {
+      document.documentElement.style.setProperty("--flicker-offset", `${e.target.value}px`);
+    });
+    document.getElementById("glitchFreq").addEventListener("input", e => {
+      setGlitchFrequency(e.target.value);
+    });
+    document.getElementById("glitchIntensity").addEventListener("input", e => {
+      glitchIntensity = parseFloat(e.target.value);
+    });
+
+    function triggerGlitch() {
+      if (!effectsEnabled || Math.random() > glitchIntensity) return;
+      const types = ["glitch","glitch-tear","glitch-jitter"];
+      const type  = types[Math.floor(Math.random() * types.length)];
+      const glc   = document.getElementById("gl");
+      glc.classList.add(type);
+      setTimeout(()=> glc.classList.remove(type), 300);
+    }
+    function setGlitchFrequency(sec) {
+      clearInterval(glitchInterval);
+      glitchInterval = setInterval(triggerGlitch, sec*1000);
+    }
+    setGlitchFrequency(document.getElementById("glitchFreq").value);
+
+  </script>
+
+  <script id="vert-shader" type="x-shader/x-vertex">
+    attribute vec2 a_pos;
+    varying   vec2 v_uv;
+    void main(){
+      v_uv = a_pos * 0.5 + 0.5;
+      gl_Position = vec4(a_pos,0,1);
+    }
+  </script>
+
+  <script id="frag-shader" type="x-shader/x-fragment">
+    precision mediump float;
+    uniform sampler2D u_tex;
+    uniform vec2      u_resolution;
+    uniform float     u_time;
+    uniform float     u_split;
+    uniform float     u_distort;
+    uniform float     u_curvature;
+    varying vec2      v_uv;
+
+    vec2 warp(vec2 uv) {
+      vec2 p = uv*2.0 - 1.0;
+      float r2 = dot(p,p);
+      p *= 1.0 + u_distort*r2;
+      p.x *= mix(1.0,1.0+u_curvature*(p.y*p.y),0.5);
+      return p*0.5 + 0.5;
+    }
+
+    void main(){
+      vec2 uv = warp(v_uv);
+      vec2 off= vec2(u_split/u_resolution.x,0.0);
+      float r = texture2D(u_tex, uv+off).r;
+      float g = texture2D(u_tex, uv).g;
+      float b = texture2D(u_tex, uv-off).b;
+      vec3 col = vec3(r,g,b);
+      float d = distance(v_uv,vec2(0.5));
+      col *= smoothstep(0.8,0.5,d);
+      gl_FragColor = vec4(col,1.0);
+    }
+  </script>
+
+  <!--MATRIX + WebGL SETUP-->
+  <script>
+    const matCanvas = document.getElementById("matrix");
+    const mCtx      = matCanvas.getContext("2d");
+    const fontSize  = 10;
+    let columns, drops;
+
+    function drawMatrix() {
+      mCtx.fillStyle = "rgba(0,0,0,0.1)";
+      mCtx.fillRect(0,0,matCanvas.width,matCanvas.height);
+      drops.forEach((d,i)=>{
+        const ch = letters[Math.floor(Math.random()*letters.length)];
+        mCtx.fillStyle = matrixColor;
+        mCtx.fillText(ch, i*fontSize, d*fontSize);
+        drops[i] = (d*fontSize>matCanvas.height && Math.random()>0.975) ? 0 : d+1;
+      });
+    }
+
+    const glCanvas = document.getElementById("gl");
+    const gl       = glCanvas.getContext("webgl") || glCanvas.getContext("experimental-webgl");
+    let prog, tex, posBuf, uRes, uTime, uSplit, uDistort, uCurve;
+
+    function compile(type, src) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        console.error("Shader error:", gl.getShaderInfoLog(s));
+        return null;
+      }
+      return s;
+    }
+
+    function initGL(){
+      const vsh = compile(gl.VERTEX_SHADER, document.getElementById("vert-shader").text);
+      const fsh = compile(gl.FRAGMENT_SHADER, document.getElementById("frag-shader").text);
+      if(!vsh||!fsh) return;
+      prog = gl.createProgram();
+      gl.attachShader(prog, vsh);
+      gl.attachShader(prog, fsh);
+      gl.linkProgram(prog);
+      if(!gl.getProgramParameter(prog,gl.LINK_STATUS)){
+        console.error("Link error:",gl.getProgramInfoLog(prog));
+        return;
+      }
+      gl.useProgram(prog);
+      posBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER,posBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+         -1,-1,  1,-1,  -1,1,
+         -1,1,   1,-1,   1,1
+      ]), gl.STATIC_DRAW);
+      const aPos = gl.getAttribLocation(prog,"a_pos");
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos,2,gl.FLOAT,false,0,0);
+
+      tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D,tex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+
+      uRes     = gl.getUniformLocation(prog,"u_resolution");
+      uTime    = gl.getUniformLocation(prog,"u_time");
+      uSplit   = gl.getUniformLocation(prog,"u_split");
+      uDistort = gl.getUniformLocation(prog,"u_distort");
+      uCurve   = gl.getUniformLocation(prog,"u_curvature");
+    }
+
+    function render(now){
+      if(!prog){ requestAnimationFrame(render); return; }
+      const t = now*0.001;
+      const splitVal   = effectsEnabled ? 2 + Math.sin(t*3)*1   : 0;
+      const distortVal = effectsEnabled ? 0.2 + Math.sin(t*1.5)*0.1 : 0;
+      const curveVal   = effectsEnabled ? 0.05 + Math.cos(t*2.3)*0.03 : 0;
+
+      gl.bindTexture(gl.TEXTURE_2D,tex);
+      gl.texImage2D(
+        gl.TEXTURE_2D,0,gl.RGBA,
+        gl.RGBA,gl.UNSIGNED_BYTE,
+        matCanvas
+      );
+
+      gl.uniform2f(uRes, glCanvas.width, glCanvas.height);
+      gl.uniform1f(uTime, t);
+      gl.uniform1f(uSplit, splitVal);
+      gl.uniform1f(uDistort, distortVal);
+      gl.uniform1f(uCurve, curveVal);
+
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      requestAnimationFrame(render);
+    }
+
+    function handleResize(){
+      const w = window.innerWidth, h = window.innerHeight;
+      matCanvas.width = w; matCanvas.height = h;
+      columns = Math.floor(w/fontSize);
+      drops   = Array(columns).fill(1);
+      mCtx.font = `${fontSize}px monospace`;
+      glCanvas.width = w; glCanvas.height = h;
+      if(gl) gl.viewport(0,0,w,h);
+    }
+
+    window.addEventListener("resize", handleResize);
+    initGL();
+    handleResize();
+    setInterval(drawMatrix, 50);
+    requestAnimationFrame(render);
+
+  </script>
+</body>
+</html>
